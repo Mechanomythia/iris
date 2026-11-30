@@ -644,9 +644,9 @@ func repoRoot(dir string) string {
 	return dir
 }
 
-var prodName = regexp.MustCompile(`(^|[^a-z])(prod|prd|production)([^a-z]|$)`)
+var prodName = regexp.MustCompile(`(^|[^a-z])(prod|prd|production|live)([^a-z]|$)`)
 
-// Env: prod, nonprod, n/a (SSH logins and signatures: what matters there
+// Env: prod (by name: prod, prd, production or live as a word), nonprod, n/a (SSH logins and signatures: what matters there
 // is the repo) or unknown (iris asks once and remembers).
 func (b *Broker) envFor(cfg *config.Config, id config.Identity) string {
 	if v := cfg.Auto.Envs[id.Key()]; v != "" {

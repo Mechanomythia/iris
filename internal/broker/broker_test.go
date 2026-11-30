@@ -536,3 +536,17 @@ func TestAutoPolicy(t *testing.T) {
 		t.Fatal("another repo must ask")
 	}
 }
+
+func TestProdByName(t *testing.T) {
+	e := start(t)
+	cfg := e.b.Config()
+	for target, want := range map[string]string{
+		"digital-pvp-prod": "prod", "gke_x_europe-west4_prd": "prod", "production-db": "prod",
+		"shop-live": "prod", "live": "prod", "eu-live-cluster": "prod",
+		"staging": "unknown", "delivery-api": "unknown", "products-api": "unknown", "olive": "unknown",
+	} {
+		if got := e.b.envFor(cfg, config.Identity{Tool: "kube", Target: target}); got != want {
+			t.Errorf("%s: %s, want %s", target, got, want)
+		}
+	}
+}

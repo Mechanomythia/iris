@@ -165,7 +165,7 @@ Iris judges every use as a **read**, a **safe write** (additive and reversible) 
 - **HTTP** (checked per request): GET/HEAD are reads. Opening an MR or PR, commenting, and creating a branch on GitLab or GitHub are safe writes. Everything else (merge, approve, delete…) is a write.
 - **Commands**: the line is split into its parts, and only the parts that can use this credential count. A local `git cherry-pick` can't trigger an SSH login, but `git push` can. The strictest part decides, and anything iris can't see into is a write. `git push` to a feature branch is a safe write. Force, delete, tags, and pushes to `main`/`master`/`release*`/… are writes. A plain `git push` asks git on your Mac which branch it is. Signing a commit is a safe write.
 
-Targets are **production** or **not**. Anything with `prod`, `prd` or `production` in its name counts as production. Anything else gets asked once in the card ("Is staging production?") and the answer is saved (`auto.envs` in the config).
+Targets are **production** or **not**. Anything with `prod`, `prd`, `production` or `live` as a word in its name counts as production. Anything else gets asked once in the card ("Is staging production?") and the answer is saved (`auto.envs` in the config).
 
 | | not prod | prod / unknown |
 |---|---|---|
