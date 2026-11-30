@@ -189,6 +189,9 @@ func (s *Server) handleControl(ctx context.Context, nc net.Conn) {
 			_ = c.Send(protocol.Response{OK: true, Status: s.B.Status()})
 		case "auto":
 			_ = c.Send(protocol.Response{OK: true, Auto: s.B.Auto()})
+		case "auto-pause":
+			s.B.SetAutoPaused(req.Paused)
+			_ = c.Send(protocol.Response{OK: true})
 		case "grants":
 			_ = c.Send(protocol.Response{OK: true, Grants: s.B.Grants.List()})
 		case "revoke":
@@ -242,7 +245,9 @@ func (s *Server) subscribe(ctx context.Context, c *protocol.Conn) {
 			}
 			switch req.Op {
 			case "decision":
-				s.B.Hub.Decide(req.ID, req.Choice)
+				s.B.Hub.Decide(req.ID, req.Choice, req.Remember, req.Env)
+			case "auto-pause":
+				s.B.SetAutoPaused(req.Paused)
 			case "ui-mode":
 				s.B.Hub.SetQuiet(sub, req.Quiet)
 			case "revoke":

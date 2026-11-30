@@ -10,6 +10,7 @@ package access
 
 import (
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/mechanomythia/iris/internal/shellfmt"
@@ -48,45 +49,237 @@ var harmless = set("cd", "ls", "pwd", "echo", "printf", "cat", "head", "tail", "
 // wrappers run the next word as the command; shellfmt marks it too.
 var wrappers = set("sudo", "env", "time", "nohup", "command", "xargs", "exec")
 
-// Command classifies a command line for one tool. ok=false: no command,
-// or it doesn't mention the tool (callers treat that as a write).
+// Safe: additive and reversible (open an MR, comment, push a feature branch,
+// sign a commit). Between Read and Write.
+const Safe = "safe"
+
+// rank orders levels: the strictest part of a command line decides.
+func rank(l string) int {
+	switch l {
+	case Read:
+		return 0
+	case Safe:
+		return 1
+	}
+	return 2
+}
+
+// Verdict is how iris judged a use.
+type Verdict struct {
+	Level string // read | safe | write
+	Why   string // what decided it, for the card ("git push to feature/x")
+	// Action names what is done, for remembered rules ("git push").
+	Action string
+	// Remember: allowed automatically only after the user said "always"
+	// for this repo (git push: it can trigger CI or a deploy).
+	Remember bool
+	// Dir: the folder the deciding command ran in (after cd / git -C).
+	Dir string
+}
+
+// CurrentBranch resolves the branch a plain `git push` pushes; set by the
+// daemon (it runs git on the host). Nil or "" = unknown, which is a write.
+var CurrentBranch func(dir string) string
+
+// Command classifies a command line for one tool (see Classify).
 func Command(tool, cmd string) (level, why string) {
+	v := Classify(tool, "", "", cmd)
+	return v.Level, v.Why
+}
+
+// Classify judges a command line for one credential use. The line is split
+// into its simple commands; only those that can use this credential count
+// (a local `git cherry-pick` can't trigger an SSH login), the strictest of
+// them decides, and anything iris can't see into is a write.
+func Classify(tool, target, cwd, cmd string) Verdict {
+	if tool == "ssh" && strings.HasPrefix(target, "signature:") {
+		return Verdict{Level: Safe, Why: "signs a commit or tag (local)", Action: "sign"}
+	}
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
-		return Write, "no command reported"
+		return Verdict{Level: Write, Why: "no command reported"}
 	}
 	progs := set(programs[tool]...)
 	if len(progs) == 0 {
-		return Write, "not a tool with reads"
+		return Verdict{Level: Write, Why: "not a tool with reads"}
 	}
-	var reads []string
+	dir := cwd
+	var parts []Verdict
 	for _, words := range shellfmt.Commands(cmd) {
 		prog, args, ok := program(words)
 		if !ok {
-			return Write, "runs " + firstText(words) + ", which iris can't see into"
+			return Verdict{Level: Write, Why: "runs " + firstText(words) + ", which iris can't see into"}
 		}
 		if prog == "" {
 			continue // assignments, loop headers
 		}
 		base := path.Base(prog)
 		switch {
-		case progs[base]:
-			lvl, what := classify(tool, base, args)
-			if lvl != Read {
-				return Write, what
+		case base == "cd":
+			if len(args) > 0 {
+				dir = join(dir, args[0])
 			}
-			reads = append(reads, what)
+		case progs[base]:
+			v, relevant := classifyFor(tool, target, base, args, dir)
+			if !relevant {
+				continue
+			}
+			parts = append(parts, v)
 		case harmless[base]:
 		case otherTool(base):
 			// gated by its own tool's prompts
 		default:
-			return Write, "runs " + base + ", which iris can't see into"
+			return Verdict{Level: Write, Why: "runs " + base + ", which iris can't see into"}
 		}
 	}
-	if len(reads) == 0 {
-		return Write, "the command doesn't run " + strings.Join(programs[tool], "/")
+	if len(parts) == 0 {
+		return Verdict{Level: Write, Why: "the command doesn't run " + strings.Join(programs[tool], "/")}
 	}
-	return Read, strings.Join(dedupe(reads), ", ")
+	out := Verdict{Level: Read}
+	var whys, actions []string
+	for _, v := range parts {
+		if rank(v.Level) > rank(out.Level) {
+			out.Level = v.Level
+		}
+		out.Remember = out.Remember || v.Remember
+		if out.Dir == "" || v.Remember {
+			out.Dir = v.Dir
+		}
+	}
+	for _, v := range parts {
+		if v.Level == out.Level {
+			whys = append(whys, v.Why)
+			actions = append(actions, v.Action)
+		}
+	}
+	out.Why = strings.Join(dedupe(whys), ", ")
+	out.Action = strings.Join(dedupe(actions), ", ")
+	return out
+}
+
+func join(dir, p string) string {
+	switch {
+	case strings.HasPrefix(p, "/"):
+		return path.Clean(p)
+	case strings.HasPrefix(p, "~"), strings.HasPrefix(p, "$"), dir == "":
+		return "" // unknown
+	}
+	return path.Join(dir, p)
+}
+
+// gitRemote: git subcommands that talk to a remote (and so can use an SSH
+// login or a git credential). Everything else is local.
+var gitRemote = set("fetch", "pull", "push", "clone", "ls-remote", "remote", "submodule")
+
+// classifyFor judges one program for this credential; relevant=false when
+// it can't use it at all.
+func classifyFor(tool, target, prog string, args []string, dir string) (Verdict, bool) {
+	if prog == "git" && (tool == "ssh" || tool == "git") {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-C" {
+				dir = join(dir, args[i+1])
+			}
+		}
+		p := positional(args, gitValueFlags)
+		if len(p) == 0 || !gitRemote[p[0]] {
+			return Verdict{}, false // local: never touches the credential
+		}
+		if p[0] == "push" {
+			return gitPush(args, dir), true
+		}
+		if p[0] == "remote" && len(p) > 1 && !set("update", "show", "-v", "get-url")[p[1]] {
+			return Verdict{Level: Write, Why: "git remote " + p[1], Dir: dir}, true
+		}
+		return Verdict{Level: Read, Why: "git " + p[0], Action: "git " + p[0], Dir: dir}, true
+	}
+	lvl, what := classify(tool, prog, args)
+	return Verdict{Level: lvl, Why: what, Action: what, Dir: dir}, true
+}
+
+// protectedBranch: pushes here can release or deploy; always a write.
+func protectedBranch(b string) bool {
+	b = strings.TrimPrefix(b, "refs/heads/")
+	switch b {
+	case "main", "master", "trunk", "develop", "production", "prod", "staging", "live", "gh-pages":
+		return true
+	}
+	return strings.HasPrefix(b, "release") || strings.HasPrefix(b, "hotfix")
+}
+
+// gitPush: a push to a feature branch is a safe write that needs a
+// remembered "always" per repo; force, delete, tags and protected
+// branches are writes.
+func gitPush(args []string, dir string) Verdict {
+	w := func(why string) Verdict { return Verdict{Level: Write, Why: why, Dir: dir} }
+	for _, a := range args {
+		switch {
+		case a == "-f", a == "--force", strings.HasPrefix(a, "--force-with-lease"), a == "--force-if-includes",
+			a == "-d", a == "--delete", a == "--mirror", a == "--all", a == "--tags", a == "--prune":
+			return w("git push " + a)
+		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "f"):
+			return w("git push " + a + " (force)")
+		}
+	}
+	p := positional(args, set("-C", "-c", "--git-dir", "--work-tree", "--repo", "-o", "--push-option", "--receive-pack", "--exec"))
+	// p[0] = "push", p[1] = remote, p[2:] = refspecs
+	var refs []string
+	if len(p) > 2 {
+		refs = p[2:]
+	}
+	if len(refs) == 0 || (len(refs) == 1 && refs[0] == "HEAD") {
+		b := ""
+		if CurrentBranch != nil {
+			b = CurrentBranch(dir)
+		}
+		if b == "" || b == "HEAD" {
+			return w("git push of the current branch (unknown)")
+		}
+		refs = []string{b}
+	}
+	for _, r := range refs {
+		if strings.HasPrefix(r, "+") || strings.HasPrefix(r, ":") || strings.HasPrefix(r, "refs/tags/") {
+			return w("git push " + r)
+		}
+		dst := r
+		if i := strings.LastIndex(r, ":"); i >= 0 {
+			dst = r[i+1:]
+		}
+		if protectedBranch(dst) {
+			return w("git push to " + dst)
+		}
+	}
+	return Verdict{Level: Safe, Why: "git push to " + strings.Join(refs, ", "), Action: "git push", Remember: true, Dir: dir}
+}
+
+// HTTPRequest judges an API request: reads by method; a few additive
+// GitLab/GitHub writes (open an MR/PR, comment, create a branch) are safe.
+func HTTPRequest(method, urlPath string) Verdict {
+	m := strings.ToUpper(method)
+	if lvl, why := HTTPMethod(m); lvl == Read {
+		return Verdict{Level: Read, Why: why, Action: m}
+	}
+	if m == "POST" {
+		for _, s := range safeHTTP {
+			if s.re.MatchString(urlPath) {
+				return Verdict{Level: Safe, Why: s.what, Action: s.what}
+			}
+		}
+	}
+	return Verdict{Level: Write, Why: m + " " + urlPath, Action: m}
+}
+
+type safeEndpoint struct {
+	re   *regexp.Regexp
+	what string
+}
+
+var safeHTTP = []safeEndpoint{
+	{regexp.MustCompile(`^/api/v4/projects/[^?]+/merge_requests$`), "opens a merge request"},
+	{regexp.MustCompile(`^/api/v4/projects/[^?]+/(merge_requests|issues)/\d+/(notes|discussions)$`), "comments"},
+	{regexp.MustCompile(`^/api/v4/projects/[^?]+/merge_requests/\d+/discussions/[^/]+/notes$`), "comments"},
+	{regexp.MustCompile(`^/api/v4/projects/[^?]+/repository/branches$`), "creates a branch"},
+	{regexp.MustCompile(`^/repos/[^/]+/[^/]+/pulls$`), "opens a pull request"},
+	{regexp.MustCompile(`^/repos/[^/]+/[^/]+/(issues|pulls)/\d+/comments$`), "comments"},
 }
 
 func otherTool(p string) bool {

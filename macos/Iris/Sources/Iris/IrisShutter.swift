@@ -154,6 +154,10 @@ final class ShutterModel: ObservableObject {
     @Published var denied = false
     /// Armed Touch ID (embedded in the panel): touching the sensor allows once.
     @Published var touchContext: LAContext?
+    /// Sent with the decision: "always" for this rule, and the answer to
+    /// "is this production?" ("prod" / "nonprod", empty = not answered).
+    @Published var remember = false
+    @Published var env = ""
 
     /// Opens the iris, then calls `done` once the animation has played.
     func open(then done: @escaping @MainActor () -> Void) {

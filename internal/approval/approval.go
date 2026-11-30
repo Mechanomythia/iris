@@ -28,15 +28,22 @@ type Request struct {
 	// can be granted for a while with "reads:<option>".
 	Access    string
 	AccessWhy string
-	PID       int
-	Cwd       string
-	Argv      []string
-	Options   []config.Option
-	TouchID   bool
-	Deadline  time.Time
+	// AskEnv: the card asks "is this production?" (the answer is saved).
+	AskEnv bool
+	// RememberLabel: the card offers "always" ("Always allow git push in
+	// repo"); empty = not offered.
+	RememberLabel string
+	PID           int
+	Cwd           string
+	Argv          []string
+	Options       []config.Option
+	TouchID       bool
+	Deadline      time.Time
 }
 
 type Decision struct {
+	Remember bool   // "always" was ticked
+	Env      string // answer to "is this production?": prod | nonprod
 	Option   config.Option
 	Denied   bool
 	TimedOut bool
@@ -55,13 +62,13 @@ func (s *Subscriber) Events() <-chan protocol.Event { return s.ch }
 type Hub struct {
 	mu      sync.Mutex
 	subs    map[*Subscriber]struct{}
-	pending map[string]chan string // id -> choice
+	pending map[string]chan answer // id -> answer
 	// Fallback is used when no UI is subscribed. Replaceable in tests.
 	Fallback func(ctx context.Context, r Request) (string, error)
 }
 
 func NewHub() *Hub {
-	return &Hub{subs: map[*Subscriber]struct{}{}, pending: map[string]chan string{}, Fallback: dialogFallback}
+	return &Hub{subs: map[*Subscriber]struct{}{}, pending: map[string]chan answer{}, Fallback: dialogFallback}
 }
 
 func (h *Hub) Subscribe() *Subscriber {
@@ -127,8 +134,24 @@ func (h *Hub) Broadcast(ev protocol.Event) {
 	}
 }
 
-// Decide delivers a UI decision. Returns false if the id is unknown/expired.
-func (h *Hub) Decide(id, choice string) bool {
+type answer struct {
+	choice   string
+	remember bool
+	env      string
+}
+
+// Decide delivers a UI decision (with "always" and the env answer).
+// Returns false if the id is unknown/expired.
+func (h *Hub) Decide(id, choice string, extra ...any) bool {
+	a := answer{choice: choice}
+	for _, x := range extra {
+		switch v := x.(type) {
+		case bool:
+			a.remember = v
+		case string:
+			a.env = v
+		}
+	}
 	h.mu.Lock()
 	ch, ok := h.pending[id]
 	h.mu.Unlock()
@@ -136,7 +159,7 @@ func (h *Hub) Decide(id, choice string) bool {
 		return false
 	}
 	select {
-	case ch <- choice:
+	case ch <- a:
 		return true
 	default:
 		return false
@@ -156,7 +179,7 @@ func (h *Hub) Ask(ctx context.Context, r Request) Decision {
 		return resolve(r, choice, "dialog")
 	}
 
-	ch := make(chan string, 1)
+	ch := make(chan answer, 1)
 	h.mu.Lock()
 	h.pending[r.ID] = ch
 	h.mu.Unlock()
@@ -169,8 +192,13 @@ func (h *Hub) Ask(ctx context.Context, r Request) Decision {
 
 	h.Broadcast(Event(r))
 	select {
-	case choice := <-ch:
-		return resolve(r, choice, "ui")
+	case a := <-ch:
+		d := resolve(r, a.choice, "ui")
+		d.Remember = a.remember && r.RememberLabel != ""
+		if r.AskEnv && (a.env == "prod" || a.env == "nonprod") {
+			d.Env = a.env
+		}
+		return d
 	case <-ctx.Done():
 		return Decision{Denied: true, TimedOut: true, Via: "ui"}
 	}
@@ -208,7 +236,7 @@ func Event(r Request) protocol.Event {
 		Tool: r.Identity.Tool, Target: r.Identity.Target, Scope: r.Identity.Scope, Label: r.Identity.Label(), Profile: r.Profile, Passthrough: r.Identity.Source.Passthrough,
 		Command: r.Command, ProcessPID: r.PID, ProcessCwd: r.Cwd, ProcessArgv: r.Argv,
 		TouchID: r.TouchID, Deadline: r.Deadline, Recent: r.Recent,
-		Access: r.Access, AccessWhy: r.AccessWhy,
+		Access: r.Access, AccessWhy: r.AccessWhy, AskEnv: r.AskEnv, RememberLabel: r.RememberLabel,
 	}
 	for _, sp := range shellfmt.Highlight(r.Command) {
 		ev.CommandSpans = append(ev.CommandSpans, protocol.CommandSpan{Text: sp.Text, Kind: sp.Kind})

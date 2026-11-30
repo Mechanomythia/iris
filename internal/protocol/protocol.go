@@ -46,6 +46,11 @@ type Request struct {
 	Choice string `json:"choice,omitempty"` // decision: deny | once | 15m | ...
 	N      int    `json:"n,omitempty"`      // audit lines
 	Quiet  bool   `json:"quiet,omitempty"`  // ui-mode: requests as a quiet island line
+	// decision extras: "always" for this rule, and the answer to "is this
+	// production?" (prod | nonprod).
+	Remember bool   `json:"remember,omitempty"`
+	Env      string `json:"env,omitempty"`
+	Paused   bool   `json:"paused,omitempty"` // auto-pause
 }
 
 type Response struct {
@@ -94,6 +99,7 @@ type Status struct {
 	ProxyListen   string    `json:"proxyListen,omitempty"`
 	PendingPrompt int       `json:"pendingPrompts"`
 	Warnings      []string  `json:"warnings,omitempty"`
+	AutoPaused    bool      `json:"autoPaused,omitempty"`
 }
 
 // Event is pushed from the daemon to subscribed UIs on control.sock.
@@ -121,6 +127,10 @@ type Event struct {
 	// be answered with "reads:<option>" to allow reads for that long.
 	Access    string `json:"access,omitempty"`
 	AccessWhy string `json:"accessWhy,omitempty"`
+	// AskEnv: ask "is this production?" and send env with the decision.
+	AskEnv bool `json:"askEnv,omitempty"`
+	// RememberLabel: offer "always"; send remember with the decision.
+	RememberLabel string `json:"rememberLabel,omitempty"`
 
 	// auto_allowed: a use that went through without a popup.
 	Time   time.Time `json:"time,omitempty"`

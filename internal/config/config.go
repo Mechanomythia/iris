@@ -48,6 +48,7 @@ type Config struct {
 	Approval    Approval    `yaml:"approval"`
 	Proxy       Proxy       `yaml:"proxy"`
 	Identities  []Identity  `yaml:"identities"`
+	Auto        Auto        `yaml:"auto,omitempty"`
 }
 
 // Passthrough lets Claude use YOUR existing credentials (kube contexts, AWS
@@ -147,6 +148,26 @@ type Identity struct {
 }
 
 // Source is exactly one of the fields.
+// Auto decides some uses without asking: reads and safe writes on
+// non-production targets, and what you told iris to remember.
+type Auto struct {
+	Disabled bool `yaml:"disabled,omitempty"`
+	// Envs: your answers to "is this production?", per identity key
+	// ("kube/gke_x_dev": nonprod). Unlisted targets go by name: prod, prd
+	// or production in it = prod; otherwise iris asks once.
+	Envs map[string]string `yaml:"envs,omitempty"`
+	// Remember: uses you said "always" to (a read, or a safe write such as
+	// git push to a feature branch in one repo).
+	Remember []AutoRule `yaml:"remember,omitempty"`
+}
+
+type AutoRule struct {
+	Tool   string `yaml:"tool"`
+	Target string `yaml:"target"`
+	Action string `yaml:"action"`
+	Repo   string `yaml:"repo,omitempty"`
+}
+
 type Source struct {
 	Command  []string  `yaml:"command,omitempty"`  // run on the host, stdout is the secret
 	Op       string    `yaml:"op,omitempty"`       // 1Password reference op://vault/item/field

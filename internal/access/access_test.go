@@ -1,6 +1,9 @@
 package access
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCommand(t *testing.T) {
 	cases := []struct {
@@ -41,7 +44,14 @@ func TestCommand(t *testing.T) {
 		{"aws", `aws secretsmanager get-secret-value --secret-id x`, Write},
 		{"aws", `aws sts get-caller-identity`, Read},
 		{"ssh", `cd /r; git fetch origin 2>&1 | tail -3`, Read},
-		{"ssh", `git push -u origin feature/x 2>&1 | grep -v 'Operation not permitted' | tail -10`, Write},
+		{"ssh", `git push -u origin feature/x 2>&1 | grep -v 'Operation not permitted' | tail -10`, Safe},
+		{"ssh", `git push origin main`, Write},
+		{"ssh", `git push --force origin feature/x`, Write},
+		{"ssh", `git push origin +feature/x`, Write},
+		{"ssh", `git push origin :feature/x`, Write},
+		{"ssh", `git push origin v1.2 refs/tags/v1.2`, Write},
+		{"ssh", `git push`, Write},                                            // current branch unknown here
+		{"ssh", `git commit -m x && git rebase -i HEAD~3 && git fetch`, Read}, // local git can't use the login
 		{"ssh", `ssh -T git@gitlab.com`, Write},
 		{"ssh", `KH=$TMPDIR/kh; GIT_SSH_COMMAND="$GIT_SSH_COMMAND -o X" git -C /r fetch`, Read},
 		{"git", `git ls-remote https://github.com/x/y`, Read},
@@ -62,6 +72,56 @@ func TestHTTPMethod(t *testing.T) {
 	for m, want := range map[string]string{"GET": Read, "head": Read, "OPTIONS": Read, "POST": Write, "PUT": Write, "DELETE": Write, "PATCH": Write} {
 		if got, _ := HTTPMethod(m); got != want {
 			t.Errorf("%s: %s", m, got)
+		}
+	}
+}
+
+// The command from the issue: local git (cherry-pick, log, diff, rev-parse)
+// can't trigger an SSH login, so only the push and ls-remote count; the push
+// decides, in the folder the cd went to.
+func TestMixedGitLine(t *testing.T) {
+	cmd := `cd /Users/joost/repos/gitops-env/gitops-dev-jess-firestore;
+git -c core.editor=true cherry-pick --continue >/dev/null &&
+  git log --oneline -2 &&
+  git diff --stat origin/main &&
+  git push -q origin feature/crossplane-firestore-iam 2>&1
+  | grep -v -E '^remote:|lfs|LFS|access to the repository';
+git ls-remote origin feature/crossplane-firestore-iam;
+git rev-parse HEAD`
+	v := Classify("ssh", "login:git", "/Users/joost", cmd)
+	if v.Level != Safe || !v.Remember || v.Action != "git push" || v.Dir != "/Users/joost/repos/gitops-env/gitops-dev-jess-firestore" {
+		t.Fatalf("login: %+v", v)
+	}
+	// The cherry-pick makes a commit: that signature is a local safe write.
+	if v := Classify("ssh", "signature:git", "/x", cmd); v.Level != Safe || v.Remember {
+		t.Fatalf("signature: %+v", v)
+	}
+	CurrentBranch = func(string) string { return "feature/y" }
+	defer func() { CurrentBranch = nil }()
+	if v := Classify("ssh", "login:git", "/r", "git push"); v.Level != Safe || v.Why != "git push to feature/y" {
+		t.Fatalf("plain push on a feature branch: %+v", v)
+	}
+	CurrentBranch = func(string) string { return "main" }
+	if v := Classify("ssh", "login:git", "/r", "git push"); v.Level != Write {
+		t.Fatalf("plain push on main: %+v", v)
+	}
+}
+
+func TestHTTPRequest(t *testing.T) {
+	cases := map[string]string{
+		"GET /api/v4/projects/a%2Fb/merge_requests/1":                                    Read,
+		"POST /api/v4/projects/signify-hue/cloud/platform/applications/x/merge_requests": Safe,
+		"POST /api/v4/projects/a/merge_requests/518/notes":                               Safe,
+		"PUT /api/v4/projects/a/merge_requests/518/merge":                                Write,
+		"POST /api/v4/projects/a/merge_requests/518/approve":                             Write,
+		"DELETE /api/v4/projects/a/repository/branches/x":                                Write,
+		"POST /repos/o/r/pulls":                                                          Safe,
+		"POST /repos/o/r/pulls/3/merge":                                                  Write,
+	}
+	for req, want := range cases {
+		m, p, _ := strings.Cut(req, " ")
+		if got := HTTPRequest(m, p); got.Level != want {
+			t.Errorf("%s: %+v, want %s", req, got, want)
 		}
 	}
 }

@@ -33,6 +33,9 @@ struct BrokerEvent: Codable {
     /// "read" or "write"; a read can be answered with "reads:<option>".
     var access: String?
     var accessWhy: String?
+    /// Ask "is this production?"; offer "always" with this label.
+    var askEnv: Bool?
+    var rememberLabel: String?
     // auto_allowed: a use that went through without a popup.
     var time: Date?
     var grant: String?
@@ -61,6 +64,7 @@ struct StatusInfo: Codable {
     let proxyListen: String?
     let pendingPrompts: Int
     var warnings: [String]?
+    var autoPaused: Bool?
 }
 
 struct AuditEntry: Codable, Hashable {

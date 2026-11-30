@@ -20,6 +20,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/mechanomythia/iris/internal/access"
 	"github.com/mechanomythia/iris/internal/audit"
 	"github.com/mechanomythia/iris/internal/broker"
 	"github.com/mechanomythia/iris/internal/config"
@@ -296,6 +297,31 @@ func cmdDaemon(args []string) error {
 	}()
 
 	// "Always" on a network prompt: remember the host in proxy.allowedHosts.
+	// Your answers ("is this production?", "always") are saved to the config.
+	b.OnAuto = func(apply func(a *config.Auto)) {
+		c, err := config.Load(*cfgPath)
+		if err != nil {
+			logger.Printf("auto: %v", err)
+			return
+		}
+		apply(&c.Auto)
+		if err := config.Save(*cfgPath, c); err != nil {
+			logger.Printf("auto: %v", err)
+		}
+	}
+	// A plain `git push` pushes the current branch: ask git on the host.
+	access.CurrentBranch = func(dir string) string {
+		if dir == "" {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
 	b.OnPersist = func(id config.Identity) {
 		if id.Tool != config.ToolNetwork {
 			return
@@ -416,6 +442,9 @@ func cmdStatus() error {
 	fmt.Println("Iris.app:", ui)
 	for _, w := range s.Warnings {
 		fmt.Println("warning:", w)
+	}
+	if s.AutoPaused {
+		fmt.Println("auto: paused (everything asks)")
 	}
 	if s.ProxyListen != "" {
 		fmt.Println("proxy:", s.ProxyListen)

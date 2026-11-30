@@ -265,7 +265,8 @@ struct ApprovalView: View {
                 }
                 HStack(spacing: Hy.s2) {
                     if let a = event.access {
-                        HyTag(text: a == "read" ? "Read" : "Write", kind: a == "read" ? .a : .m)
+                        HyTag(text: a == "read" ? "Read" : a == "safe" ? "Safe write" : "Write",
+                              kind: a == "read" ? .a : a == "safe" ? .g : .m)
                             .help(event.accessWhy ?? "")
                     }
                     if event.passthrough == true {
@@ -326,6 +327,25 @@ struct ApprovalView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if event.askEnv == true {
+                row("Prod?") {
+                    HStack(spacing: Hy.s2) {
+                        Text("Is \(event.target ?? "this") production?")
+                            .font(Hy.ui(12))
+                            .foregroundStyle(Hy.dust)
+                        Spacer(minLength: Hy.s2)
+                        envButton("Production", "prod")
+                        envButton("Not prod", "nonprod")
+                    }
+                    .help("Remembered. Reads and safe writes on non-production then go through without asking.")
+                }
+            }
+            if let label = event.rememberLabel, !label.isEmpty {
+                row("Always") {
+                    Toggle(label, isOn: $shutter.remember)
+                        .toggleStyle(HyToggle(onLabel: "Yes", offLabel: "Ask"))
+                }
+            }
             if isRead {
                 row("Grant") {
                     Toggle(readsOnly ? "Time grants allow only reads on \(event.target ?? "this target"); writes keep asking"
@@ -353,6 +373,11 @@ struct ApprovalView: View {
         }
         .padding(.horizontal, Hy.s5)
         .padding(.vertical, Hy.s4)
+    }
+
+    private func envButton(_ title: String, _ value: String) -> some View {
+        Button(title) { shutter.env = shutter.env == value ? "" : value }
+            .buttonStyle(HyButton(kind: shutter.env == value ? .primary : .secondary, small: true))
     }
 
     /// Titles stay short (the footer is full); the Grant row says whether

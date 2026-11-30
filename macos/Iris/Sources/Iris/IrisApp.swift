@@ -206,6 +206,10 @@ struct MenuContent: View {
 
             Neatline()
 
+            Toggle("Auto-allow reads and safe writes on non-prod", isOn: Binding(get: { state.autoOn }, set: { state.setAuto($0) }))
+                .toggleStyle(HyToggle(onLabel: "On", offLabel: "Paused"))
+                .help("Paused: everything asks again (until you switch it back on or the broker restarts).")
+
             Toggle("Requests in the notch", isOn: Binding(get: { state.quietRequests }, set: { state.setQuietRequests($0) }))
                 .toggleStyle(HyToggle(onLabel: "Notch", offLabel: "Popup"))
                 .help("Notch: a quiet line that doesn't take focus; the shortcut unfolds it. Popup: a centred popup right away.")

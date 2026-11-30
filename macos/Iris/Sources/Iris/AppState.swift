@@ -129,6 +129,14 @@ final class AppState: ObservableObject {
         }
     }
 
+    var autoOn: Bool { !(status?.autoPaused ?? false) }
+
+    /// Pause auto-allow: everything asks until switched back on.
+    func setAuto(_ on: Bool) {
+        _ = try? Control.call(["op": "auto-pause", "paused": !on])
+        refresh()
+    }
+
     func setQuietRequests(_ on: Bool) {
         quietRequests = on
         UserDefaults.standard.set(on, forKey: "quietRequests")
@@ -168,7 +176,12 @@ final class AppState: ObservableObject {
         if !authenticated { panel?.disarmTouchID() }
         let send: @MainActor (String) -> Void = { [weak self] c in
             guard let self else { return }
-            self.subscription.send(["op": "decision", "id": id, "choice": c])
+            var msg: [String: Any] = ["op": "decision", "id": id, "choice": c]
+            if let sh = panel?.shutter {
+                msg["remember"] = sh.remember
+                if !sh.env.isEmpty { msg["env"] = sh.env }
+            }
+            self.subscription.send(msg)
             self.panels.removeValue(forKey: id)?.close()
             self.island.remove(id)
             if self.island.cardOpen { self.cardClosed() }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -377,22 +378,22 @@ func TestReadsGrant(t *testing.T) {
 func TestAccessFromCommands(t *testing.T) {
 	e := start(t)
 	id := config.Identity{Tool: "kube", Target: "staging"}
-	if lvl, _ := e.b.accessFor(id, ProcInfo{}); lvl != "write" {
+	if v := e.b.accessFor(id, ProcInfo{}); v.Access != "write" {
 		t.Fatal("no command: write")
 	}
 	e.b.AddContext("kubectl get pods", "/", "s", "", "t1")
-	if lvl, why := e.b.accessFor(id, ProcInfo{}); lvl != "read" {
-		t.Fatalf("kubectl get: %s (%s)", lvl, why)
+	if v := e.b.accessFor(id, ProcInfo{}); v.Access != "read" {
+		t.Fatalf("kubectl get: %+v", v)
 	}
 	e.b.AddContext("kubectl delete pod x", "/", "s", "", "t2")
-	if lvl, _ := e.b.accessFor(id, ProcInfo{}); lvl != "write" {
+	if v := e.b.accessFor(id, ProcInfo{}); v.Access != "write" {
 		t.Fatal("concurrent delete must make it a write")
 	}
 	e.b.EndContext("t2")
-	if lvl, _ := e.b.accessFor(id, ProcInfo{}); lvl != "read" {
+	if v := e.b.accessFor(id, ProcInfo{}); v.Access != "read" {
 		t.Fatal("after the delete ended: read again")
 	}
-	if lvl, _ := e.b.accessFor(config.Identity{Tool: "ssh", Target: "signature:git"}, ProcInfo{}); lvl != "write" {
+	if v := e.b.accessFor(config.Identity{Tool: "ssh", Target: "signature:git"}, ProcInfo{}); v.Access != "safe" {
 		t.Fatal("signing is a write")
 	}
 }
@@ -423,5 +424,115 @@ func TestUnsandboxedAlwaysAsks(t *testing.T) {
 	e.b.Hub.Fallback = func(context.Context, approval.Request) (string, error) { return "reads:15m", nil }
 	if err := e.b.ApproveUnsandboxed(ctx, "x", "/repo", ""); err == nil {
 		t.Fatal("anything but the once option must deny")
+	}
+}
+
+// Auto mode: reads and safe writes on non-prod go through; unknown targets
+// ask once ("is this production?") and remember; git push needs "always"
+// per repo; writes and prod always ask.
+func TestAutoPolicy(t *testing.T) {
+	e := start(t)
+	ctx := context.Background()
+	var mu sync.Mutex
+	var asked []approval.Request
+	answerFn := func(r approval.Request) (string, bool, string) { return "deny", false, "" }
+	setAnswer := func(f func(approval.Request) (string, bool, string)) { mu.Lock(); answerFn = f; mu.Unlock() }
+	count := func() int { mu.Lock(); defer mu.Unlock(); return len(asked) }
+	get := func(i int) approval.Request { mu.Lock(); defer mu.Unlock(); return asked[i] }
+	// Answer like the app does: choice plus extras through the hub.
+	e.b.Hub.Fallback = nil
+	sub := e.b.Hub.Subscribe()
+	go func() {
+		for ev := range sub.Events() {
+			if ev.Type != "approval_request" {
+				continue
+			}
+			r := approval.Request{ID: ev.ID, Access: ev.Access, AskEnv: ev.AskEnv, RememberLabel: ev.RememberLabel, Command: ev.Command}
+			mu.Lock()
+			asked = append(asked, r)
+			f := answerFn
+			mu.Unlock()
+			c, rem, env := f(r)
+			e.b.Hub.Decide(ev.ID, c, rem, env)
+		}
+	}()
+	var saved []func(*config.Auto)
+	e.b.OnAuto = func(f func(*config.Auto)) { mu.Lock(); saved = append(saved, f); mu.Unlock() }
+
+	kube := ProcInfo{}
+	e.b.AddContext("kubectl get pods", "/", "s", "", "t1")
+	// "staging" is unknown: ask, offer the env question, answer non-prod.
+	setAnswer(func(r approval.Request) (string, bool, string) { return "once", false, "nonprod" })
+	if _, err := e.b.Credential(ctx, "kube", "staging", kube); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 1 || !get(0).AskEnv || get(0).Access != "read" {
+		t.Fatalf("first: %d", count())
+	}
+	mu.Lock()
+	nsaved := len(saved)
+	mu.Unlock()
+	if nsaved != 1 {
+		t.Fatal("the env answer must be saved")
+	}
+	// Now non-prod: the next read goes through without asking.
+	e.b.EndContext("t1")
+	e.b.AddContext("kubectl logs deploy/api", "/", "s", "", "t2")
+	if _, err := e.b.Credential(ctx, "kube", "staging", kube); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 1 {
+		t.Fatal("a read on non-prod must not ask")
+	}
+	if a := e.b.Auto(); len(a) == 0 || a[len(a)-1].Grant != "read on non-prod" {
+		t.Fatalf("auto: %+v", a)
+	}
+	// A write on non-prod still asks.
+	e.b.EndContext("t2")
+	e.b.AddContext("kubectl delete pod x", "/", "s", "", "t3")
+	setAnswer(func(r approval.Request) (string, bool, string) { return "deny", false, "" })
+	if _, err := e.b.Credential(ctx, "kube", "staging", kube); err == nil {
+		t.Fatal("write must ask (and was denied)")
+	}
+	if count() != 2 || get(1).AskEnv || get(1).RememberLabel != "" {
+		t.Fatalf("write: %+v", get(1))
+	}
+	// Pause: even the read asks again.
+	e.b.EndContext("t3")
+	e.b.AddContext("kubectl get ns", "/", "s", "", "t4")
+	e.b.SetAutoPaused(true)
+	if _, err := e.b.Credential(ctx, "kube", "staging", kube); err == nil || count() != 3 {
+		t.Fatal("paused: must ask")
+	}
+	e.b.SetAutoPaused(false)
+	e.b.EndContext("t4")
+
+	// git push: safe, but only automatic after "always" for this repo.
+	e.b.Reload()
+	cfg := e.b.Config()
+	cfg.Passthrough.Tools = append(cfg.Passthrough.Tools, "ssh")
+	e.b.AddContext("cd /repo && git push origin feature/x", "/", "s", "", "p1")
+	setAnswer(func(r approval.Request) (string, bool, string) { return "once", true, "" })
+	if err := e.b.ApproveUse(ctx, "ssh", "login:git", "", kube); err != nil {
+		t.Fatal(err)
+	}
+	last := get(count() - 1)
+	if last.Access != "safe" || last.RememberLabel != "Always allow git push in repo" {
+		t.Fatalf("push: %+v", last)
+	}
+	n := count()
+	e.b.EndContext("p1")
+	e.b.AddContext("git -C /repo push -u origin feature/y", "/", "s", "", "p2")
+	if err := e.b.ApproveUse(ctx, "ssh", "login:git", "", kube); err != nil {
+		t.Fatal(err)
+	}
+	if count() != n {
+		t.Fatal("remembered push must not ask")
+	}
+	e.b.EndContext("p2")
+	e.b.AddContext("cd /other && git push origin feature/z", "/", "s", "", "p3")
+	setAnswer(func(r approval.Request) (string, bool, string) { return "deny", false, "" })
+	if err := e.b.ApproveUse(ctx, "ssh", "login:git", "", kube); err == nil || count() != n+1 {
+		t.Fatal("another repo must ask")
 	}
 }

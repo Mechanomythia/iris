@@ -450,7 +450,7 @@ struct IslandView: View {
                     Text((e.access ?? "use").uppercased())
                         .font(Hy.ui(9, 650))
                         .tracking(0.8)
-                        .foregroundStyle(e.access == "read" ? Hy.classA : Hy.classK)
+                        .foregroundStyle(e.access == "read" ? Hy.classA : e.access == "safe" ? Hy.classG : Hy.classK)
                         .frame(width: 40, alignment: .leading)
                     Text(AppState.describe(e))
                         .font(Hy.mono(11.5))

@@ -291,9 +291,9 @@ func (p *Proxy) forward(w http.ResponseWriter, in *http.Request, scheme, hostpor
 		}
 	}
 	inj := func() bool {
-		lvl, why := access.HTTPMethod(in.Method)
+		v := access.HTTPRequest(in.Method, in.URL.Path)
 		cred, err := p.B.Credential(in.Context(), config.ToolHTTP, host, broker.ProcInfo{
-			Argv: []string{in.Method + " " + scheme + "://" + hostport + in.URL.Path}, Access: lvl, AccessWhy: why})
+			Argv: []string{in.Method + " " + scheme + "://" + hostport + in.URL.Path}, Access: v.Level, AccessWhy: v.Why, Action: v.Action})
 		if err != nil {
 			http.Error(w, "iris proxy: "+err.Error(), http.StatusForbidden)
 			return false

@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -47,8 +50,11 @@ type Broker struct {
 	ctxMu    sync.Mutex
 	contexts []hookContext
 
-	autoMu sync.Mutex
-	auto   []protocol.Event // recent uses without a popup
+	autoMu     sync.Mutex
+	auto       []protocol.Event // recent uses without a popup
+	autoPaused bool
+	// OnAuto saves what you told iris: an env answer or a remembered rule.
+	OnAuto func(apply func(a *config.Auto))
 
 	rejMu     sync.Mutex
 	rejected  map[string]rejection // identity key → last upstream rejection
@@ -85,10 +91,13 @@ type ProcInfo struct {
 	Cwd     string
 	Argv    []string
 	Profile string // Claude config dir label (self-reported)
-	// Access: "read"/"write" when the caller knows (the proxy, from the HTTP
-	// method); empty = decide from Claude's running command.
+	// Access: read/safe/write when the caller knows (the proxy, from the
+	// HTTP request); empty = decide from Claude's running command.
 	Access    string
 	AccessWhy string
+	Action    string // for remembered rules ("git push", "kubectl get")
+	Repo      string // git checkout the command ran in
+	Remember  bool   // allowed automatically only once remembered
 }
 
 func New(cfg *config.Config, cfgPath string, log *audit.Log) *Broker {
@@ -270,10 +279,19 @@ func (b *Broker) Credential(ctx context.Context, tool, target string, p ProcInfo
 }
 
 func (b *Broker) ensureGrant(ctx context.Context, cfg *config.Config, id config.Identity, p ProcInfo) (*grants.Grant, error) {
-	p.Access, p.AccessWhy = b.accessFor(id, p)
+	p = b.accessFor(id, p)
 	read := p.Access == access.Read
 	for attempt := 0; attempt < 3; attempt++ {
 		if g, ok := b.Grants.UseFor(id.Tool, id.Target, p.Profile, read); ok {
+			b.noteAuto(id, p, g)
+			return g, nil
+		}
+		if why := b.autoRule(cfg, id, p); why != "" {
+			now := b.now()
+			g := &grants.Grant{ID: grants.NewID(), Tool: id.Tool, Target: id.Target, Scope: id.Scope, Profile: p.Profile,
+				Option: why, GrantedAt: now, ExpiresAt: now.Add(time.Minute), Uses: 1}
+			b.Audit.Write(audit.Entry{Event: "auto", Tool: id.Tool, Target: id.Target, Scope: id.Scope, Profile: p.Profile,
+				GrantID: g.ID, Option: why, PID: p.PID, Cwd: p.Cwd, Detail: p.Access + ": " + p.AccessWhy})
 			b.noteAuto(id, p, g)
 			return g, nil
 		}
@@ -355,7 +373,35 @@ func (b *Broker) ask(ctx context.Context, cfg *config.Config, id config.Identity
 		PID:    p.PID, Cwd: p.Cwd, Argv: p.Argv, Options: opts, TouchID: cfg.Approval.TouchID,
 		Deadline: b.now().Add(timeout), Access: p.Access, AccessWhy: p.AccessWhy,
 	}
+	if env := b.envFor(cfg, id); env == "unknown" && id.Tool != config.ToolNetwork {
+		req.AskEnv = true // "is this production?", remembered
+	}
+	if canRemember(id, p) {
+		req.RememberLabel = rememberLabel(id, p)
+	}
 	d := b.Hub.Ask(ctx, req)
+	if d.Env == "prod" || d.Env == "nonprod" {
+		b.persistAuto(func(a *config.Auto) {
+			if a.Envs == nil {
+				a.Envs = map[string]string{}
+			}
+			a.Envs[id.Key()] = d.Env
+		})
+	}
+	if !d.Denied && d.Remember && req.RememberLabel != "" {
+		rule := config.AutoRule{Tool: id.Tool, Target: id.Target, Action: p.Action}
+		if p.Remember {
+			rule.Repo = p.Repo
+		}
+		b.persistAuto(func(a *config.Auto) {
+			for _, r := range a.Remember {
+				if r == rule {
+					return
+				}
+			}
+			a.Remember = append(a.Remember, rule)
+		})
+	}
 	if d.Denied {
 		ev := "deny"
 		if d.TimedOut {
@@ -515,25 +561,34 @@ func (b *Broker) Warnings() []string {
 	return out
 }
 
-// accessFor decides read or write. The caller may know (HTTP method);
-// otherwise every running command that could have triggered this tool must
-// be a read, so a concurrent write can't hide behind a read.
-func (b *Broker) accessFor(id config.Identity, p ProcInfo) (string, string) {
+// accessFor judges a use: read, safe write or write. The caller may know
+// (the proxy sees the HTTP request); otherwise every running command that
+// could use this credential is judged, and the strictest decides, so a
+// concurrent write can't hide behind a read.
+func (b *Broker) accessFor(id config.Identity, p ProcInfo) ProcInfo {
 	if p.Access != "" {
-		return p.Access, p.AccessWhy
+		return p
+	}
+	set := func(v access.Verdict) ProcInfo {
+		p.Access, p.AccessWhy, p.Action, p.Remember = v.Level, v.Why, v.Action, v.Remember
+		if v.Dir != "" {
+			p.Repo = repoRoot(v.Dir)
+		}
+		return p
 	}
 	tool := id.Tool
 	switch {
 	case tool == config.ToolNetwork:
-		return access.Write, "network access"
+		return set(access.Verdict{Level: access.Write, Why: "network access"})
 	case tool == config.ToolSSH && strings.HasPrefix(id.Target, "signature:"):
-		return access.Write, "signs a commit or tag"
+		return set(access.Classify(tool, id.Target, "", ""))
 	case tool == config.ToolHTTP:
-		return access.Write, "unknown request"
+		return set(access.Verdict{Level: access.Write, Why: "unknown request"})
 	}
 	b.ctxMu.Lock()
 	defer b.ctxMu.Unlock()
 	now := b.now()
+	var out *access.Verdict
 	var whys []string
 	for _, c := range b.contexts {
 		if now.Sub(c.at) > contextWindow(c) || (p.Profile != "" && c.profile != "" && c.profile != p.Profile) {
@@ -549,16 +604,145 @@ func (b *Broker) accessFor(id config.Identity, p ProcInfo) (string, string) {
 		if !mentions {
 			continue
 		}
-		lvl, why := access.Command(tool, c.command)
-		if lvl != access.Read {
-			return access.Write, why
+		v := access.Classify(tool, id.Target, c.cwd, c.command)
+		if v.Level == access.Write {
+			return set(v)
 		}
-		whys = append(whys, why)
+		if out == nil || levelRank(v.Level) > levelRank(out.Level) {
+			vv := v
+			out = &vv
+		}
+		whys = append(whys, v.Why)
 	}
-	if len(whys) == 0 {
-		return access.Write, "no command reported for it"
+	if out == nil {
+		return set(access.Verdict{Level: access.Write, Why: "no command reported for it"})
 	}
-	return access.Read, strings.Join(whys, "; ")
+	if len(whys) > 1 {
+		out.Why = strings.Join(whys, "; ")
+	}
+	return set(*out)
+}
+
+func levelRank(l string) int {
+	switch l {
+	case access.Read:
+		return 0
+	case access.Safe:
+		return 1
+	}
+	return 2
+}
+
+// repoRoot: the git checkout a folder belongs to (remembered rules are per
+// repo); the folder itself when it isn't one.
+func repoRoot(dir string) string {
+	for d := dir; d != "/" && d != "." && d != ""; d = filepath.Dir(d) {
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+	}
+	return dir
+}
+
+var prodName = regexp.MustCompile(`(^|[^a-z])(prod|prd|production)([^a-z]|$)`)
+
+// Env: prod, nonprod, n/a (SSH logins and signatures: what matters there
+// is the repo) or unknown (iris asks once and remembers).
+func (b *Broker) envFor(cfg *config.Config, id config.Identity) string {
+	if v := cfg.Auto.Envs[id.Key()]; v != "" {
+		return v
+	}
+	switch id.Tool {
+	case config.ToolSSH:
+		return "n/a"
+	case config.ToolNetwork, ToolUnsandboxed:
+		return "unknown"
+	}
+	if prodName.MatchString(strings.ToLower(id.Target)) {
+		return "prod"
+	}
+	return "unknown"
+}
+
+// autoRule says why a use may go through without asking, or "". It never
+// covers writes, network, running outside the sandbox, or prod (unless you
+// remembered that exact read or safe write).
+func (b *Broker) autoRule(cfg *config.Config, id config.Identity, p ProcInfo) string {
+	if cfg.Auto.Disabled || b.AutoPaused() {
+		return ""
+	}
+	if id.Tool == config.ToolNetwork || id.Tool == ToolUnsandboxed {
+		return ""
+	}
+	if p.Access != access.Read && p.Access != access.Safe {
+		return ""
+	}
+	for _, r := range cfg.Auto.Remember {
+		if r.Tool == id.Tool && r.Target == id.Target && r.Action == p.Action && r.Repo == p.Repo {
+			if r.Repo != "" {
+				return "remembered: " + p.Action + " in " + filepath.Base(r.Repo)
+			}
+			return "remembered: " + p.Action
+		}
+	}
+	if p.Remember {
+		return "" // e.g. git push: only once you said "always" for this repo
+	}
+	switch b.envFor(cfg, id) {
+	case "nonprod", "n/a":
+		if p.Access == access.Read {
+			return "read on non-prod"
+		}
+		return "safe write on non-prod"
+	}
+	return ""
+}
+
+// persistAuto applies a change to the auto rules now and saves it.
+func (b *Broker) persistAuto(apply func(a *config.Auto)) {
+	// Copy on write: requests in flight keep reading the old config.
+	b.mu.Lock()
+	c := *b.cfg
+	c.Auto.Envs = map[string]string{}
+	for k, v := range b.cfg.Auto.Envs {
+		c.Auto.Envs[k] = v
+	}
+	c.Auto.Remember = append([]config.AutoRule(nil), b.cfg.Auto.Remember...)
+	apply(&c.Auto)
+	b.cfg = &c
+	b.mu.Unlock()
+	if b.OnAuto != nil {
+		b.OnAuto(apply)
+	}
+}
+
+// AutoPaused: the menu's "Pause auto" (until unpaused or restart).
+func (b *Broker) AutoPaused() bool {
+	b.autoMu.Lock()
+	defer b.autoMu.Unlock()
+	return b.autoPaused
+}
+
+func (b *Broker) SetAutoPaused(v bool) {
+	b.autoMu.Lock()
+	b.autoPaused = v
+	b.autoMu.Unlock()
+	b.Hub.Broadcast(protocol.Event{Type: "grants_changed"})
+}
+
+// canRemember: "always" is offered for reads and safe writes, never writes.
+func canRemember(id config.Identity, p ProcInfo) bool {
+	if id.Tool == config.ToolNetwork || id.Tool == ToolUnsandboxed || p.Action == "" {
+		return false
+	}
+	return p.Access == access.Read || p.Access == access.Safe
+}
+
+func rememberLabel(id config.Identity, p ProcInfo) string {
+	if p.Repo != "" && p.Remember {
+		return "Always allow " + p.Action + " in " + filepath.Base(p.Repo)
+	}
+	return "Always allow " + p.Action + " on " + id.Target
 }
 
 // ToolUnsandboxed names requests to run a command outside the sandbox.
@@ -659,7 +843,7 @@ func (b *Broker) RevokeSession(profile string) int {
 func (b *Broker) Status() *protocol.Status {
 	cfg := b.Config()
 	s := &protocol.Status{Version: Version, StartedAt: b.started, UIConnected: b.Hub.UIConnected(),
-		ProxyListen: b.ProxyListen, PendingPrompt: b.Hub.Pending(), Warnings: b.Warnings()}
+		ProxyListen: b.ProxyListen, PendingPrompt: b.Hub.Pending(), Warnings: b.Warnings(), AutoPaused: b.AutoPaused()}
 	for _, id := range cfg.Identities {
 		s.Identities = append(s.Identities, id.Label())
 	}

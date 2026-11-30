@@ -158,6 +158,23 @@ Some things can't run in the sandbox (Playwright's browser, for one). Claude can
 
 By default a request doesn't pop up and take focus. It waits as one quiet line under the notch: what it's for, the target, the command, READ/WRITE, how many more are waiting, and a countdown (3 minutes; `approval.quietTimeout`). Press **⌥⌘I** (record your own shortcut in the menu) or click the line. The full request unfolds from the notch, with the command, why it's a read or write, the Grant switch and Touch ID. Only that card takes the keyboard; your app stays in front. **Esc** (Later) folds it back, still waiting. Allowing or denying folds it into the notch and shows the next one. Touch ID only works on the unfolded card, so you read before you approve. Switch **Requests in the notch** to *Popup* in the menu for the old centred popup.
 
+## Auto-allow: reads and safe writes on non-prod
+
+Iris judges every use as a **read**, a **safe write** (additive and reversible) or a **write**:
+
+- **HTTP** (checked per request): GET/HEAD are reads. Opening an MR or PR, commenting, and creating a branch on GitLab or GitHub are safe writes. Everything else (merge, approve, delete…) is a write.
+- **Commands**: the line is split into its parts, and only the parts that can use this credential count. A local `git cherry-pick` can't trigger an SSH login, but `git push` can. The strictest part decides, and anything iris can't see into is a write. `git push` to a feature branch is a safe write. Force, delete, tags, and pushes to `main`/`master`/`release*`/… are writes. A plain `git push` asks git on your Mac which branch it is. Signing a commit is a safe write.
+
+Targets are **production** or **not**. Anything with `prod`, `prd` or `production` in its name counts as production. Anything else gets asked once in the card ("Is staging production?") and the answer is saved (`auto.envs` in the config).
+
+| | not prod | prod / unknown |
+|---|---|---|
+| read | allowed automatically | asks |
+| safe write | allowed automatically (git push: once you said "always" for that repo) | asks |
+| write, network, outside the sandbox | asks | asks |
+
+For reads and safe writes the card offers **Always**, such as "Always allow git push in gitops-dev-jess-firestore". It's remembered per repo for pushes (`auto.remember`). Everything allowed automatically shows up in the island and the audit log (`auto` events). **Auto-allow** in the menu pauses it, and then everything asks again.
+
 ## Reads, writes, and what went through without asking
 
 Every request is a **read** or a **write**, and the popup shows which and why:
