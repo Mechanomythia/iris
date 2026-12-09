@@ -271,12 +271,34 @@ final class AppState: ObservableObject {
                     self.restartStaleBroker()
                 }
             } catch {
-                await MainActor.run { self.lastError = error.localizedDescription }
+                await MainActor.run {
+                    self.lastError = error.localizedDescription
+                    self.startMissingBroker()
+                }
             }
         }
     }
 
     private var triedBrokerRestart = false
+    private var triedBrokerStart = false
+
+    /// The broker isn't answering at all: the stale-version restart below never
+    /// fires then. If a launch agent is installed, `iris restart` loads it into
+    /// launchd when it isn't registered (or restarts it when it is). Once per
+    /// launch, so a broker that keeps crashing doesn't loop.
+    private func startMissingBroker() {
+        guard !triedBrokerStart else { return }
+        triedBrokerStart = true
+        let plist = NSHomeDirectory() + "/Library/LaunchAgents/dev.iris.broker.plist"
+        let bin = IrisPaths.bundledBin + "/iris"
+        guard FileManager.default.fileExists(atPath: plist),
+              FileManager.default.isExecutableFile(atPath: bin) else { return }
+        Task.detached {
+            _ = Self.run(bin, ["restart"])
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await MainActor.run { self.refresh() }
+        }
+    }
 
     static var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
