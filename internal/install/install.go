@@ -366,16 +366,49 @@ func InstallLaunchAgent(irisBin string) error {
 	if err := os.WriteFile(p, []byte(plist(irisBin)), 0o644); err != nil {
 		return err
 	}
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = exec.Command("launchctl", "bootout", domain+"/"+paths.LaunchAgentLabel).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", domain, p).CombinedOutput(); err != nil {
-		return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(string(out)))
+	// bootout returns before launchd has finished removing the service, and a
+	// bootstrap in that window fails ("5: Input/output error"), which left the
+	// agent unregistered until the next login. Wait for it to be gone first.
+	_ = exec.Command("launchctl", "bootout", launchdTarget()).Run()
+	for i := 0; i < 30 && LaunchAgentLoaded(); i++ {
+		time.Sleep(100 * time.Millisecond)
 	}
-	return nil
+	return LoadLaunchAgent()
+}
+
+func launchdDomain() string { return fmt.Sprintf("gui/%d", os.Getuid()) }
+func launchdTarget() string { return launchdDomain() + "/" + paths.LaunchAgentLabel }
+
+// LaunchAgentLoaded reports whether launchd knows the broker service in the
+// user's GUI domain (a plist on disk alone isn't enough: kickstart needs this).
+func LaunchAgentLoaded() bool {
+	return exec.Command("launchctl", "print", launchdTarget()).Run() == nil
+}
+
+// LoadLaunchAgent bootstraps the existing plist into the user's GUI domain;
+// RunAtLoad starts the broker. Retries for a few seconds, because launchd
+// refuses a bootstrap while a previous instance is still being torn down.
+func LoadLaunchAgent() error {
+	p := paths.LaunchAgentPlist()
+	if _, err := os.Stat(p); err != nil {
+		return fmt.Errorf("no launch agent at %s: run `iris install`", paths.Tilde(p))
+	}
+	var last error
+	for i := 0; i < 10; i++ {
+		out, err := exec.Command("launchctl", "bootstrap", launchdDomain(), p).CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		last = fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(string(out)))
+		time.Sleep(300 * time.Millisecond)
+		if LaunchAgentLoaded() {
+			return nil
+		}
+	}
+	return last
 }
 
 func UninstallLaunchAgent() error {
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = exec.Command("launchctl", "bootout", domain+"/"+paths.LaunchAgentLabel).Run()
+	_ = exec.Command("launchctl", "bootout", launchdTarget()).Run()
 	return os.Remove(paths.LaunchAgentPlist())
 }

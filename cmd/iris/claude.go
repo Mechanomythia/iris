@@ -174,9 +174,19 @@ func cmdRestart() error {
 	if _, err := os.Stat(paths.LaunchAgentPlist()); err != nil {
 		return errors.New("no launch agent installed: run `iris install`")
 	}
-	target := fmt.Sprintf("gui/%d/%s", os.Getuid(), paths.LaunchAgentLabel)
-	if out, err := exec.Command("launchctl", "kickstart", "-k", target).CombinedOutput(); err != nil {
-		return fmt.Errorf("launchctl kickstart: %v: %s", err, strings.TrimSpace(string(out)))
+	// The plist can be on disk while launchd doesn't know the service (a
+	// bootstrap that failed during install, or a bootout): kickstart then says
+	// "Could not find service". Load it instead; RunAtLoad starts the broker.
+	if !install.LaunchAgentLoaded() {
+		if err := install.LoadLaunchAgent(); err != nil {
+			return fmt.Errorf("launch agent was not loaded and loading it failed: %v", err)
+		}
+		fmt.Println("launch agent was not loaded in launchd: loaded it")
+	} else {
+		target := fmt.Sprintf("gui/%d/%s", os.Getuid(), paths.LaunchAgentLabel)
+		if out, err := exec.Command("launchctl", "kickstart", "-k", target).CombinedOutput(); err != nil {
+			return fmt.Errorf("launchctl kickstart: %v: %s", err, strings.TrimSpace(string(out)))
+		}
 	}
 	// Report what is running now (give it a moment to bind its sockets).
 	for i := 0; i < 20; i++ {

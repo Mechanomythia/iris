@@ -415,7 +415,7 @@ func sshPeer(c net.Conn) (int, []string) {
 func control(req protocol.Request, out *protocol.Response) error {
 	resp, err := protocol.Call(paths.ControlSocket(), req, 10*time.Second)
 	if err != nil {
-		return fmt.Errorf("broker not reachable (%v). Is it running? `launchctl print gui/%d/%s` or `iris daemon`", err, os.Getuid(), paths.LaunchAgentLabel)
+		return fmt.Errorf("broker not reachable (%v). Start it in the background with `iris restart` (or `iris install` if that says no launch agent is installed), or in the foreground with `iris daemon`", err)
 	}
 	if !resp.OK {
 		return errors.New(resp.Error)
